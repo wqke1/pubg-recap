@@ -154,8 +154,9 @@ def weapon_class(causer):
 
 TELE_KEYS = ("dmg_ar", "dmg_dmr", "dmg_sr", "dmg_smg", "dmg_lmg", "dmg_sg", "dmg_other", "dmg_gren", "dmg_molo",
              "taken", "taken_zone", "stolen", "lost", "knocked", "revived", "gren", "smoke", "flash", "molo",
-             "pick_gren", "pick_molo", "pick_smoke", "pick_flash", "drop_gren", "drop_molo", "drop_smoke", "drop_flash", "healed")
-TELE_VERSION = 2  # incrémenter quand on ajoute des clés → le backfill recomplète les matchs récents
+             "pick_gren", "pick_molo", "pick_smoke", "pick_flash", "drop_gren", "drop_molo", "drop_smoke", "drop_flash", "healed",
+             "chips", "recalled")  # chips = coéquipiers ramenés avec leur puce ; recalled = fois où on a été ramené
+TELE_VERSION = 3  # incrémenter quand on ajoute des clés → le backfill recomplète les matchs récents
 
 
 def throwable_kind(item_id):
@@ -175,8 +176,32 @@ def telemetry_stats(url, accounts):
     def team(c):
         return (c or {}).get("teamId")
 
+    # Puces : ramassée dans la caisse d'un coéquipier (LogItemPickupFromLootBox, creatorAccountId = le mort),
+    # enregistrée à la tour (LogItemUse), puis le mort réapparaît (LogPlayerCreate après le début du match).
+    CHIP = "Item_Bluechip_C"
+    held, pending, started = defaultdict(list), {}, False
+
     for ev in events:
         t = ev.get("_T")
+        if t == "LogMatchStart":
+            started = True
+        elif t == "LogItemPickupFromLootBox" and (ev.get("item") or {}).get("itemId") == CHIP:
+            a, owner = acc(ev.get("character")), ev.get("creatorAccountId")
+            if a in st and owner in st and owner != a:
+                held[a].append(owner)
+        elif t == "LogItemUse" and (ev.get("item") or {}).get("itemId") == CHIP:
+            a = acc(ev.get("character"))
+            if held.get(a):
+                pending[held[a].pop(0)] = a
+        elif t == "LogPlayerCreate" and started:
+            v = acc(ev.get("character"))
+            if v in st:
+                a = pending.pop(v, None) or next((h for h, owners in held.items() if v in owners), None)
+                if a:
+                    if v in held[a]:
+                        held[a].remove(v)
+                    st[a]["chips"] += 1
+                    st[v]["recalled"] += 1
         if t == "LogPlayerTakeDamage":
             a, v, dmg = acc(ev.get("attacker")), acc(ev.get("victim")), ev.get("damage", 0)
             cat = ev.get("damageTypeCategory", "")
@@ -439,6 +464,35 @@ def esc(t):
     return str(t).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+RECORDS = [("kills", "Kills sur une game", lambda v: f"{v:.0f}"),
+           ("damage", "Dégâts sur une game", lambda v: f"{v:.0f}"),
+           ("longest", "Kill le plus lointain", lambda v: f"{v:.0f} m"),
+           ("squad", "Kills de squad sur une game", lambda v: f"{v:.0f}")]
+
+
+def records_broken(group):
+    """Records du groupe battus pendant la session : [(libellé, joueur, valeur, ancien joueur, ancienne valeur)].
+    Référence = toutes les parties enregistrées avant la session ; seuls les joueurs du cercle comptent."""
+    def scan(m, best, out=None):
+        circle = [p for p in m["players"] if alias(p["name"]) in CIRCLE]
+        cands = [(k, alias(p["name"]), p[k]) for p in circle for k in ("kills", "damage", "longest")]
+        cands.append(("squad", "la squad", sum(p["kills"] for p in m["players"])))
+        for k, who, v in cands:
+            if v > best.get(k, (None, 0))[1]:
+                if out is not None:
+                    out[k] = (who, v) + out.get(k, best.get(k, (None, 0)))[-2:]
+                best[k] = (who, v)
+
+    best, out = {}, {}
+    for (d,) in DB.execute("SELECT data FROM matches WHERE created_at < ? ORDER BY created_at", (group[0]["created_at"],)):
+        scan(json.loads(d), best)
+    if not best:  # pas d'historique : rien à battre
+        return []
+    for m in group:
+        scan(m, best, out)
+    return [(label, *out[k][:2], *out[k][2:], fmt) for k, label, fmt in RECORDS if k in out]
+
+
 def recap_html(group, rp_now, rp_prev):
     n = len(group)
     agg, randoms = split_randoms(aggregate(group), n)  # randoms de passage (< moitié des parties) : pas de ligne
@@ -467,7 +521,6 @@ def recap_html(group, rp_now, rp_prev):
     ranked_players = sorted(agg.items(), key=lambda kv: -rating(kv[1], n))
     for pos, (name, st) in enumerate(ranked_players, 1):
         dpp = st["damage"] / st["games"]
-        kda = (st["kills"] + st["assists"]) / max(1, sum(st["death_order"]))
         badges = "".join(badge(t, rp, d, raw, name) for raw, t, rp, d in rp_by_alias.get(name, []))
         cnt = f'<small>{st["games"]}/{n}</small>' if st["games"] < n else ""
         shown = name if len(name) <= 14 else name[:13] + "…"
@@ -480,7 +533,7 @@ def recap_html(group, rp_now, rp_prev):
           <div class="stat"><b>{st['kills']}</b><i>kills</i></div>
           <div class="stat"><b>{st['assists']}</b><i>assists</i></div>
           <div class="stat dmg"><b>{dpp:.0f}</b><i>dég/p</i><div class="bar"><div style="width:{100 * dpp / max_dmg:.0f}%"></div></div></div>
-          <div class="stat"><b>{kda:.1f}</b><i>KDA</i></div>
+          <div class="stat"><b>{st['kills'] / st['games']:.1f}</b><i>kills/game</i></div>
           <div class="stat"><b>{fmt_time(st['survived'] / st['games'])}</b><i>survie</i></div>
         </div>"""
 
@@ -494,6 +547,13 @@ def recap_html(group, rp_now, rp_prev):
               ("🚑", "Médecin", medic[0], f"{medic[1]['revives']} revives"),
               ("💀", "Premier mort", first_death[0], f"{first_death[1]['first_death']}/{first_death[1]['games']}")]
     titles_html = "".join(f'<div class="title"><span class="ico">{i}</span><div><i>{t}</i><b>{esc(w)}</b><s>{v}</s></div></div>' for i, t, w, v in titles)
+
+    records_html = "".join(
+        f'<div class="record"><span class="ico">🏅</span><div><i>{esc(label)}</i><b>{esc(who)} · {fmt(v)}</b>'
+        f'<s>ancien record : {esc(old_who or "—")} · {fmt(old_v)}</s></div></div>'
+        for label, who, v, old_who, old_v, fmt in records_broken(group))
+    if records_html:
+        records_html = f'<h2>Records battus</h2><div class="records">{records_html}</div>'
 
     games_html = ""
     for i, m in enumerate(group, 1):
@@ -547,6 +607,12 @@ def recap_html(group, rp_now, rp_prev):
     .title i {{ display: block; font-style: normal; font-size: 11px; color: #949ba4; text-transform: uppercase; }}
     .title b {{ display: block; font-size: 15px; color: #fff; }}
     .title s {{ display: block; text-decoration: none; font-size: 12px; color: #b5bac1; }}
+    .records {{ display: flex; gap: 10px; flex-wrap: wrap; }}
+    .record {{ flex: 1 1 40%; background: #2e2a1e; border: 1px solid #f2a900; border-radius: 10px; padding: 10px 12px; display: flex; gap: 10px; align-items: center; }}
+    .record .ico {{ font-size: 22px; }}
+    .record i {{ display: block; font-style: normal; font-size: 11px; color: #f2a900; text-transform: uppercase; }}
+    .record b {{ display: block; font-size: 15px; color: #fff; }}
+    .record s {{ display: block; text-decoration: none; font-size: 12px; color: #b5bac1; }}
     .games {{ display: grid; grid-template-columns: 1fr 1fr; grid-auto-flow: column; gap: 6px 12px; }}
     .gt {{ color: #6d7079; font-size: 12px; width: 40px; }}
     .game {{ display: flex; align-items: center; gap: 8px; background: #26282c; border-radius: 8px; padding: 7px 10px; font-size: 13px; border-left: 3px solid transparent; }}
@@ -573,6 +639,7 @@ def recap_html(group, rp_now, rp_prev):
       <div class="rows">{rows}</div>
       <h2>Titres</h2>
       <div class="titles">{titles_html}</div>
+      {records_html}
       <h2>Parties</h2>
       <div class="games" style="grid-template-rows: repeat({(n + 1) // 2}, auto)">{games_html}</div>
       <div class="foot"><span></span><span>mis à jour {datetime.now():%Hh%M}</span></div>
@@ -640,7 +707,7 @@ def detail_html(group, rp_now, rp_prev, width=1640):
     SECTIONS = [
         ("Combat", "#f2a900", [
             ("Matches", lambda s: s["games"]), ("Kills", lambda s: s["kills"]), ("Assists", lambda s: s["assists"]),
-            ("KDA", lambda s: f"{(s['kills'] + s['assists']) / deaths(s):.2f}"), ("KD", lambda s: f"{s['kills'] / deaths(s):.2f}"),
+            ("Kills / game", lambda s: f"{s['kills'] / s['games']:.2f}"),
             ("KAS", lambda s: f"{s.get('kas', 0) / s['games']:.2f}"), ("Knocks", lambda s: s["dbnos"]),
             ("Kills / Knocks", lambda s: f"{s['kills'] / s['dbnos']:.2f}" if s["dbnos"] else "–"),
             ("Headshot kills", lambda s: s["hs"]), ("Longest kill (m)", lambda s: num(s["longest"])),
@@ -660,6 +727,7 @@ def detail_html(group, rp_now, rp_prev, width=1640):
             ("Died 3rd", lambda s: s["death_order"][2]), ("Died 4th", lambda s: s["death_order"][3]),
             ("Alive at end", lambda s: s["games"] - sum(s["death_order"])),
             ("Knocked", tele(lambda s: T(s)["knocked"])), ("Revived", tele(lambda s: T(s)["revived"])), ("Revives", lambda s: s["revives"]),
+            ("Chip recalls", tele(lambda s: T(s).get("chips", 0))), ("Recalled by chip", tele(lambda s: T(s).get("recalled", 0))),
             ("Time survived", lambda s: tm(s["survived"])), ("Avg time survived", lambda s: tm(s["survived"] / s["games"]))]),
         ("Utility", "#7aa2ff", [
             ("Grenades picked", tele(lambda s: T(s)["pick_gren"])), ("Grenades dropped", tele(lambda s: T(s)["drop_gren"])), ("Grenades thrown", tele(lambda s: T(s)["gren"])),
